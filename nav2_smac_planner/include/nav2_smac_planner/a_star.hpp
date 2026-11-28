@@ -35,6 +35,8 @@
 #include "nav2_smac_planner/types.hpp"
 #include "nav2_smac_planner/constants.hpp"
 
+#include "nav2_core/start_state.hpp"
+
 namespace nav2_smac_planner
 {
 
@@ -46,6 +48,8 @@ template<typename NodeT>
 class AStarAlgorithm
 {
 public:
+  nav2_core::StartState startState() const {return start_state_;}
+  void resetStartState() {start_state_ = nav2_core::StartState::Unchecked;}
   typedef NodeT * NodePtr;
   typedef robin_hood::unordered_node_map<unsigned int, NodeT> Graph;
   typedef std::vector<NodePtr> NodeVector;
@@ -183,6 +187,7 @@ public:
   unsigned int & getSizeDim3();
 
 protected:
+  nav2_core::StartState start_state_ = nav2_core::StartState::Unchecked;
   /**
    * @brief Get pointer to next goal in open set
    * @return Node pointer reference to next heuristically scored node

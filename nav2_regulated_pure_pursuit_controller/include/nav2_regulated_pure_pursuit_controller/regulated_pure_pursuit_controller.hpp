@@ -32,6 +32,8 @@
 #include "nav2_util/geometry_utils.hpp"
 #include "geometry_msgs/msg/pose2_d.hpp"
 
+#include "nav2_core/start_state.hpp"
+
 namespace nav2_regulated_pure_pursuit_controller
 {
 
@@ -46,6 +48,7 @@ struct VelocityCommandEvaluation
 {
   geometry_msgs::msg::TwistStamped command;
   bool collision_detected{false};
+  nav2_core::StartState start_state{nav2_core::StartState::Unchecked};
   nav_msgs::msg::Path transformed_plan;
   geometry_msgs::msg::PointStamped carrot;
   nav_msgs::msg::Path collision_arc;
@@ -136,7 +139,12 @@ public:
    */
   void setSpeedLimit(const double & speed_limit, const bool & percentage) override;
 
+  // Read immediately after a serialized command/evaluation, including collision exceptions.
+  nav2_core::StartState startState() const {return start_state_;}
+  void resetStartState() {start_state_ = nav2_core::StartState::Unchecked;}
+
 protected:
+  nav2_core::StartState start_state_ = nav2_core::StartState::Unchecked;
   struct PathProgress
   {
     size_t segment_start{0};

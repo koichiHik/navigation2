@@ -197,6 +197,7 @@ void AStarAlgorithm<NodeT>::setGoal(
 template<typename NodeT>
 bool AStarAlgorithm<NodeT>::areInputsValid()
 {
+  resetStartState();
   // Check if graph was filled in
   if (_graph.empty()) {
     throw std::runtime_error("Failed to compute path, no costmap given.");
@@ -216,8 +217,10 @@ bool AStarAlgorithm<NodeT>::areInputsValid()
 
   // Check if starting point is valid
   if (!_start->isNodeValid(_traverse_unknown, _collision_checker)) {
+    start_state_ = nav2_core::StartState::Invalid;
     throw std::runtime_error("Starting point in lethal space! Cannot create feasible plan.");
   }
+  start_state_ = nav2_core::StartState::Valid;
 
   return true;
 }

@@ -350,6 +350,7 @@ geometry_msgs::msg::TwistStamped RegulatedPurePursuitController::computeVelocity
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> costmap_lock(*costmap_->getMutex());
   std::lock_guard<std::mutex> lock_reinit(mutex_);
 
+  start_state_ = nav2_core::StartState::Unchecked;
   goal_dist_tol_ = goalDistanceTolerance(goal_checker);
   auto evaluation = evaluateTransformedPlan(
     transformPlan(global_plan_, pose, &path_progress_), pose, speed,
@@ -369,6 +370,7 @@ VelocityCommandEvaluation RegulatedPurePursuitController::evaluateVelocityComman
   // Candidate evaluation reads the same Costmap as the normal controller entry point.
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> costmap_lock(*costmap_->getMutex());
   std::lock_guard<std::mutex> lock_reinit(mutex_);
+  start_state_ = nav2_core::StartState::Unchecked;
   if (!std::isfinite(speed_limit) || speed_limit < 0.0) {
     throw nav2_core::PlannerException("Invalid candidate speed limit");
   }
@@ -481,6 +483,7 @@ VelocityCommandEvaluation RegulatedPurePursuitController::evaluateTransformedPla
   if (use_collision_detection_) {
     evaluation.collision_detected = checkCollision(
       pose, linear_vel, angular_vel, carrot_dist, evaluation.collision_arc);
+    evaluation.start_state = start_state_;
   }
 
   // populate and return message
@@ -617,13 +620,16 @@ bool RegulatedPurePursuitController::checkCollision(
   // Note(stevemacenski): This may be a bit unusual, but the robot_pose is in
   // odom frame and the carrot_pose is in robot base frame.
 
+  start_state_ = nav2_core::StartState::Unchecked;
   // check current point is OK
   if (inCollision(
       robot_pose.pose.position.x, robot_pose.pose.position.y,
       tf2::getYaw(robot_pose.pose.orientation)))
   {
+    start_state_ = nav2_core::StartState::Invalid;
     return true;
   }
+  start_state_ = nav2_core::StartState::Valid;
 
   // visualization messages
   arc_pts_msg.header.frame_id = costmap_ros_->getGlobalFrameID();

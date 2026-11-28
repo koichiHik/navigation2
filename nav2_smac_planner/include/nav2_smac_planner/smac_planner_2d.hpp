@@ -88,6 +88,10 @@ public:
     const geometry_msgs::msg::PoseStamped & start,
     const geometry_msgs::msg::PoseStamped & goal) override;
 
+  nav2_core::StartState startState() const {
+    return _a_star ? _a_star->startState() : nav2_core::StartState::Unchecked;
+  }
+
 protected:
   /**
    * @brief Callback executed when a parameter change is detected
