@@ -128,6 +128,8 @@ void RegulatedPurePursuitController::configure(
     node, plugin_name_ + ".max_allowed_time_to_collision_up_to_carrot",
     rclcpp::ParameterValue(1.0));
   declare_parameter_if_not_declared(
+    node, plugin_name_ + ".min_collision_check_distance", rclcpp::ParameterValue(0.0));
+  declare_parameter_if_not_declared(
     node, plugin_name_ + ".use_collision_detection",
     rclcpp::ParameterValue(true));
   declare_parameter_if_not_declared(
@@ -198,6 +200,11 @@ void RegulatedPurePursuitController::configure(
   node->get_parameter(
     plugin_name_ + ".max_allowed_time_to_collision_up_to_carrot",
     max_allowed_time_to_collision_up_to_carrot_);
+  node->get_parameter(plugin_name_ + ".min_collision_check_distance", min_collision_check_distance_);
+  if (!std::isfinite(min_collision_check_distance_) || min_collision_check_distance_ < 0.0) {
+    throw std::invalid_argument(
+            plugin_name_ + ".min_collision_check_distance must be finite and nonnegative");
+  }
   node->get_parameter(
     plugin_name_ + ".use_collision_detection",
     use_collision_detection_);
@@ -639,7 +646,8 @@ bool RegulatedPurePursuitController::checkCollision(
   pose_msg.header.stamp = arc_pts_msg.header.stamp;
 
   double projection_time = 0.0;
-  if (fabs(linear_vel) < 0.01 && fabs(angular_vel) > 0.01) {
+  const bool rotating_in_place = fabs(linear_vel) < 0.01 && fabs(angular_vel) > 0.01;
+  if (rotating_in_place) {
     // rotating to heading at goal or toward path
     // Equation finds the angular distance required for the largest
     // part of the robot radius to move to another costmap cell:
@@ -659,6 +667,35 @@ bool RegulatedPurePursuitController::checkCollision(
   curr_pose.x = robot_pose.pose.position.x;
   curr_pose.y = robot_pose.pose.position.y;
   curr_pose.theta = tf2::getYaw(robot_pose.pose.orientation);
+
+  if (min_collision_check_distance_ > 0.0 && !rotating_in_place && fabs(linear_vel) > 0.0) {
+    // Keep the commanded curvature, but do not let a low translational speed or
+    // a nearby carrot shorten the minimum sweep. Include its exact endpoint,
+    // even when the distance is not a multiple of the costmap resolution.
+    const double horizon = std::max(
+      max_allowed_time_to_collision_up_to_carrot_,
+      min_collision_check_distance_ / fabs(linear_vel));
+    const double distance_limit = std::max(carrot_dist, min_collision_check_distance_);
+    double elapsed = 0.0;
+    while (elapsed < horizon) {
+      const double step = std::min(projection_time, horizon - elapsed);
+      curr_pose.x += step * linear_vel * cos(curr_pose.theta);
+      curr_pose.y += step * linear_vel * sin(curr_pose.theta);
+      curr_pose.theta += step * angular_vel;
+      elapsed += step;
+      if (hypot(curr_pose.x - robot_xy.x, curr_pose.y - robot_xy.y) > distance_limit + 1e-9) {
+        break;
+      }
+      pose_msg.pose.position.x = curr_pose.x;
+      pose_msg.pose.position.y = curr_pose.y;
+      pose_msg.pose.position.z = 0.01;
+      arc_pts_msg.poses.push_back(pose_msg);
+      if (inCollision(curr_pose.x, curr_pose.y, curr_pose.theta)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   // only forward simulate within time requested
   int i = 1;
@@ -1095,6 +1132,14 @@ RegulatedPurePursuitController::dynamicParametersCallback(
       return result;
     }
     const auto & name = parameter.get_name();
+    if (name == plugin_name_ + ".min_collision_check_distance" &&
+      (parameter.get_type() != ParameterType::PARAMETER_DOUBLE ||
+      !std::isfinite(parameter.as_double()) || parameter.as_double() < 0.0))
+    {
+      result.successful = false;
+      result.reason = "min_collision_check_distance must be a finite nonnegative double";
+      return result;
+    }
     if (name == plugin_name_ + ".enforce_path_inversion" &&
       parameter.get_type() != ParameterType::PARAMETER_BOOL)
     {
@@ -1166,6 +1211,8 @@ RegulatedPurePursuitController::dynamicParametersCallback(
         approach_velocity_scaling_dist_ = parameter.as_double();
       } else if (name == plugin_name_ + ".max_allowed_time_to_collision_up_to_carrot") {
         max_allowed_time_to_collision_up_to_carrot_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".min_collision_check_distance") {
+        min_collision_check_distance_ = parameter.as_double();
       } else if (name == plugin_name_ + ".cost_scaling_dist") {
         cost_scaling_dist_ = parameter.as_double();
       } else if (name == plugin_name_ + ".cost_scaling_gain") {

@@ -50,6 +50,13 @@ public:
 
   double getGoalTolerance() {return goal_dist_tol_;}
 
+  bool checkCollisionWrapper(
+    const geometry_msgs::msg::PoseStamped & pose, double linear, double angular,
+    double carrot_distance, nav_msgs::msg::Path & arc)
+  {
+    return checkCollision(pose, linear, angular, carrot_distance, arc);
+  }
+
   rcl_interfaces::msg::SetParametersResult updateParameters(
     const std::vector<rclcpp::Parameter> & parameters)
   {
@@ -1343,6 +1350,175 @@ TEST_F(AngularVelocityLimitTest, rejects_invalid_initial_limits)
     node->declare_parameter("test_rpp.max_angular_vel", invalid);
     BasicAPIRPP controller;
     EXPECT_THROW(controller.configure(node, "test_rpp", tf_, costmap_), std::invalid_argument);
+  }
+}
+
+class MinimumCollisionDistanceTest : public AngularVelocityLimitTest
+{
+protected:
+  void SetUp() override
+  {
+    AngularVelocityLimitTest::SetUp();
+    auto * map = costmap_->getCostmap();
+    std::fill_n(map->getCharMap(), map->getSizeInCellsX() * map->getSizeInCellsY(),
+      nav2_costmap_2d::FREE_SPACE);
+    std::vector<geometry_msgs::msg::Point> footprint(4);
+    footprint[0].x = footprint[1].x = 0.1;
+    footprint[2].x = footprint[3].x = -0.1;
+    footprint[0].y = footprint[3].y = 0.1;
+    footprint[1].y = footprint[2].y = -0.1;
+    costmap_->setRobotFootprint(footprint);
+    update({rclcpp::Parameter("test_rpp.min_collision_check_distance", 0.2)});
+  }
+
+  bool project(double linear, double angular, double carrot, nav_msgs::msg::Path & arc)
+  {
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header.frame_id = costmap_->getGlobalFrameID();
+    pose.header.stamp = rclcpp::Time(1);
+    pose.pose.orientation.w = 1.0;
+    return ctrl_->checkCollisionWrapper(pose, linear, angular, carrot, arc);
+  }
+
+  void wall(double x)
+  {
+    auto * map = costmap_->getCostmap();
+    unsigned int mx, my;
+    ASSERT_TRUE(map->worldToMap(x, 0.0, mx, my));
+    for (unsigned int y = 0; y < map->getSizeInCellsY(); ++y) {
+      map->setCost(mx, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+};
+
+TEST_F(MinimumCollisionDistanceTest, slow_translation_checks_twenty_centimetres_in_both_directions)
+{
+  for (const double speed : {0.001, 0.05, 0.1, 0.15}) {
+    for (const double direction : {-1.0, 1.0}) {
+      nav_msgs::msg::Path arc;
+      EXPECT_FALSE(project(direction * speed, 0.0, 0.05, arc));
+      ASSERT_FALSE(arc.poses.empty());
+      EXPECT_NEAR(arc.poses.back().pose.position.x, direction * 0.2, 1e-12);
+    }
+  }
+}
+
+TEST_F(MinimumCollisionDistanceTest, exact_endpoint_is_checked_even_between_grid_steps)
+{
+  for (const double distance : {0.02, 0.2, 0.23}) {
+    update({rclcpp::Parameter("test_rpp.min_collision_check_distance", distance)});
+    nav_msgs::msg::Path arc;
+    EXPECT_FALSE(project(0.001, 0.0, 0.01, arc));
+    ASSERT_FALSE(arc.poses.empty());
+    EXPECT_NEAR(arc.poses.back().pose.position.x, distance, 1e-12);
+  }
+}
+
+TEST_F(MinimumCollisionDistanceTest, obstacles_inside_floor_stop_both_controller_entry_points)
+{
+  wall(0.30);  // Beyond the legacy 0.05 m projection, within the 0.2 m sweep + body.
+  update({rclcpp::Parameter("test_rpp.use_collision_detection", true),
+    rclcpp::Parameter("test_rpp.desired_linear_vel", 0.05)});
+  ctrl_->deactivate();
+  ctrl_->cleanup();
+  ctrl_->configure(node_, "test_rpp", tf_, costmap_);
+  ctrl_->activate();
+  nav_msgs::msg::Path arc;
+  EXPECT_TRUE(project(0.05, 0.0, 0.05, arc));
+  EXPECT_THROW(command(0.5, 0.0), nav2_regulated_pure_pursuit_controller::CollisionDetected);
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.header.frame_id = costmap_->getGlobalFrameID();
+  pose.header.stamp = node_->now();
+  pose.pose.orientation.w = 1.0;
+  const auto result = ctrl_->evaluateVelocityCommands(
+    ctrl_->getPlan(), 0.05, pose, geometry_msgs::msg::Twist(), &goal_checker_);
+  EXPECT_TRUE(result.collision_detected);
+  EXPECT_EQ(result.start_state, nav2_core::StartState::Valid);
+}
+
+TEST_F(MinimumCollisionDistanceTest, floor_does_not_stop_for_a_farther_obstacle)
+{
+  wall(0.45);
+  nav_msgs::msg::Path arc;
+  EXPECT_FALSE(project(0.05, 0.0, 0.05, arc));
+  ASSERT_FALSE(arc.poses.empty());
+  EXPECT_NEAR(arc.poses.back().pose.position.x, 0.2, 1e-12);
+}
+
+TEST_F(MinimumCollisionDistanceTest, faster_translation_retains_time_and_carrot_limits)
+{
+  nav_msgs::msg::Path arc;
+  EXPECT_FALSE(project(0.5, 0.0, 1.0, arc));
+  ASSERT_FALSE(arc.poses.empty());
+  EXPECT_NEAR(arc.poses.back().pose.position.x, 0.5, 1e-12);
+  update({rclcpp::Parameter("test_rpp.max_allowed_time_to_collision_up_to_carrot", 3.0)});
+  arc.poses.clear();
+  EXPECT_FALSE(project(1.0, 0.0, 1.5, arc));
+  ASSERT_FALSE(arc.poses.empty());
+  EXPECT_NEAR(arc.poses.back().pose.position.x, 1.5, 1e-12);
+}
+
+TEST_F(MinimumCollisionDistanceTest, turning_follows_the_commanded_arc_and_rotation_is_unchanged)
+{
+  nav_msgs::msg::Path arc;
+  EXPECT_FALSE(project(0.1, 0.2, 0.05, arc));
+  ASSERT_EQ(arc.poses.size(), 4u);
+  EXPECT_GT(arc.poses.back().pose.position.x, 0.19);
+  EXPECT_GT(arc.poses.back().pose.position.y, 0.02);
+
+  nav_msgs::msg::Path with_floor, legacy;
+  EXPECT_FALSE(project(0.0, 0.5, 0.0, with_floor));
+  update({rclcpp::Parameter("test_rpp.min_collision_check_distance", 0.0)});
+  EXPECT_FALSE(project(0.0, 0.5, 0.0, legacy));
+  EXPECT_EQ(with_floor, legacy);
+  nav_msgs::msg::Path stopped;
+  EXPECT_FALSE(project(0.0, 0.0, 0.0, stopped));
+  EXPECT_TRUE(stopped.poses.empty());
+}
+
+TEST_F(MinimumCollisionDistanceTest, zero_restores_legacy_projection_and_invalid_updates_are_atomic)
+{
+  update({rclcpp::Parameter("test_rpp.min_collision_check_distance", 0.0)});
+  nav_msgs::msg::Path arc;
+  EXPECT_FALSE(project(0.1, 0.0, 0.3, arc));
+  ASSERT_EQ(arc.poses.size(), 1u);
+  EXPECT_NEAR(arc.poses.back().pose.position.x, 0.05, 1e-12);
+  for (const double invalid : {-0.1, std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity()})
+  {
+    const auto result = node_->set_parameters_atomically({
+      rclcpp::Parameter("test_rpp.desired_linear_vel", 0.5),
+      rclcpp::Parameter("test_rpp.min_collision_check_distance", invalid)});
+    EXPECT_FALSE(result.successful);
+    EXPECT_DOUBLE_EQ(ctrl_->getSpeed(), 1.0);
+  }
+  EXPECT_FALSE(ctrl_->updateParameters({
+    rclcpp::Parameter("test_rpp.min_collision_check_distance", 1)}).successful);
+}
+
+TEST_F(MinimumCollisionDistanceTest, all_plugin_names_read_the_floor_and_reject_invalid_configuration)
+{
+  for (const std::string name : {"pure_pursuit", "recovery_rpp", "rpp"}) {
+    auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("minimum_" + name);
+    node->declare_parameter(name + ".min_collision_check_distance", 0.2);
+    BasicAPIRPP controller;
+    controller.configure(node, name, tf_, costmap_);
+    geometry_msgs::msg::PoseStamped pose;
+    pose.pose.orientation.w = 1.0;
+    nav_msgs::msg::Path arc;
+    EXPECT_FALSE(controller.checkCollisionWrapper(pose, 0.05, 0.0, 0.05, arc));
+    ASSERT_FALSE(arc.poses.empty());
+    EXPECT_NEAR(arc.poses.back().pose.position.x, 0.2, 1e-12);
+    controller.cleanup();
+  }
+  for (const double invalid : {-0.1, std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity()})
+  {
+    auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("invalid_minimum");
+    node->declare_parameter("rpp.min_collision_check_distance", invalid);
+    BasicAPIRPP controller;
+    EXPECT_THROW(controller.configure(node, "rpp", tf_, costmap_), std::invalid_argument);
   }
 }
 
