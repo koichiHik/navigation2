@@ -192,6 +192,8 @@ void RegionAwareDecayLayer::History::clear()
 
 RegionAwareDecayLayer::~RegionAwareDecayLayer()
 {
+  // Disconnect the raw-this forwarding callback while its filter still exists.
+  for (auto & connection : observation_connections_) {connection.disconnect();}
   dyn_params_handler_.reset();
   for (auto & notifier : observation_notifiers_) {
     notifier.reset();
@@ -206,6 +208,7 @@ void RegionAwareDecayLayer::onInitialize()
   }
   clock_ = node->get_clock();
   declareParameter("enabled", rclcpp::ParameterValue(true));
+  declareParameter("missing_input_warning_only", rclcpp::ParameterValue(false));
   declareParameter("footprint_clearing_enabled", rclcpp::ParameterValue(true));
   declareParameter("min_obstacle_height", rclcpp::ParameterValue(0.0));
   declareParameter("max_obstacle_height", rclcpp::ParameterValue(2.0));
@@ -230,6 +233,7 @@ void RegionAwareDecayLayer::onInitialize()
   double transform_tolerance;
   std::vector<std::string> regions;
   node->get_parameter(name_ + ".enabled", enabled_);
+  node->get_parameter(name_ + ".missing_input_warning_only", missing_input_warning_only_);
   node->get_parameter(name_ + ".footprint_clearing_enabled", footprint_clearing_enabled_);
   node->get_parameter(name_ + ".min_obstacle_height", min_obstacle_height_);
   node->get_parameter(name_ + ".max_obstacle_height", max_obstacle_height_);
@@ -413,13 +417,22 @@ void RegionAwareDecayLayer::onInitialize()
       sensor_msgs::msg::PointCloud2, rclcpp_lifecycle::LifecycleNode>>(node, topic, qos, options);
   subscriber->unsubscribe();
   auto filter = std::make_shared<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
-    *subscriber, *tf_, global_frame_, 50, node->get_node_logging_interface(),
+    *tf_, global_frame_, 50, node->get_node_logging_interface(),
     node->get_node_clock_interface(), tf2::durationFromSec(transform_tolerance));
   filter->registerCallback(std::bind(&RegionAwareDecayLayer::pointCloud2Callback, this,
       std::placeholders::_1, observation_buffers_.front()));
   if (!sensor_frame.empty()) {
     filter->setTargetFrames(std::vector<std::string>{global_frame_, sensor_frame});
   }
+  // Humble has no MessageFilter failure callback. Record receipt before add(),
+  // which may synchronously deliver. A latest packet that never emerges (TF
+  // failure, filter queue/drop) cannot be mistaken for simple source silence.
+  std::weak_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> weak_filter = filter;
+  observation_connections_.push_back(subscriber->registerCallback(
+    [this, weak_filter](sensor_msgs::msg::PointCloud2::ConstSharedPtr message) {
+      observeIncomingPointCloud(message);
+      if (auto selected_filter = weak_filter.lock()) {selected_filter->add(message);}
+    }));
   observation_subscribers_.push_back(subscriber);
   observation_notifiers_.push_back(filter);
   dyn_params_handler_ = node->add_on_set_parameters_callback(
@@ -482,6 +495,9 @@ void RegionAwareDecayLayer::clearInput()
   current_ = false;
   last_enqueued_capture_ns_ = 0;
   last_enqueued_generation_ = 0;
+  latest_filter_input_.reset();
+  filter_input_pending_ = false;
+  notification_hard_failure_ = false;
   for (auto & notifier : observation_notifiers_) {
     notifier->clear();
   }
@@ -568,11 +584,21 @@ bool RegionAwareDecayLayer::checkClock()
   if (backwards) {
     ++clock_resets_;
     clearInput();
+    notification_hard_failure_ = true;
     clearHistories();
     Costmap2D::resetMaps();
     RCLCPP_WARN(logger_, "RegionAwareDecayLayer ROS time moved backwards; history and input reset");
   }
   return backwards;
+}
+
+void RegionAwareDecayLayer::observeIncomingPointCloud(
+  sensor_msgs::msg::PointCloud2::ConstSharedPtr message)
+{
+  std::lock_guard<Costmap2D::mutex_t> guard(*getMutex());
+  if (!active_ || !enabled_) {return;}
+  latest_filter_input_ = std::move(message);
+  filter_input_pending_ = true;
 }
 
 void RegionAwareDecayLayer::pointCloud2Callback(
@@ -583,6 +609,7 @@ void RegionAwareDecayLayer::pointCloud2Callback(
   if (!active_ || !enabled_ || !message || !buffer) {
     return;
   }
+  if (message == latest_filter_input_) {filter_input_pending_ = false;}
   checkClock();
   buffer->lock();
   buffer->bufferCloud(*message);
@@ -615,12 +642,14 @@ void RegionAwareDecayLayer::pointCloud2Callback(
     update_pending_ = false;
     current_ = false;
     buffer->invalidate();
+    notification_hard_failure_ = true;
     RCLCPP_ERROR(logger_,
       "RegionAwareDecayLayer observation queue overflow (%zu); retained grid unavailable until new input",
       observation_queue_size_);
     return;
   }
   auto event = std::make_shared<QueuedObservation>();
+  notification_hard_failure_ = false;
   event->observation = std::make_shared<Observation>(observations.front());
   event->freshness = BufferedFreshness{buffer, freshness};
   event->source = source_name_;
@@ -1013,6 +1042,19 @@ bool RegionAwareDecayLayer::isCurrent() const
     }
   }
   return true;
+}
+
+bool RegionAwareDecayLayer::canPlanWithoutFreshObservation() const
+{
+  std::lock_guard<Costmap2D::mutex_t> guard(*getMutex());
+  if (!missing_input_warning_only_ || !enabled_ || !active_ ||
+    notification_hard_failure_ || filter_input_pending_ ||
+    (last_clock_ns_ >= 0 && clock_->now().nanoseconds() < last_clock_ns_) ||
+    observation_buffers_.size() != 1)
+  {
+    return false;
+  }
+  return observation_buffers_.front()->isMissingOrStaleOnly();
 }
 
 void RegionAwareDecayLayer::activate()
