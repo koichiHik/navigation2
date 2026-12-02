@@ -2061,8 +2061,9 @@ TEST_F(RegionAwareDecayLayerTest, WarningOnlyPreservesMissingStaleAndRetainedObs
   update();
   EXPECT_TRUE(isCurrentForPlanning(*map_));
   receive(99950);
-  // An accepted but unapplied observation is not missing or expired.
-  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  // Initial missing input remains allowed until its accepted recovery is applied.
+  EXPECT_FALSE(map_->isCurrent());
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
   update();
   ASSERT_TRUE(map_->isCurrent());
   ASSERT_EQ(LETHAL_OBSTACLE, obstacleCost());
@@ -2072,8 +2073,52 @@ TEST_F(RegionAwareDecayLayerTest, WarningOnlyPreservesMissingStaleAndRetainedObs
   EXPECT_TRUE(isCurrentForPlanning(*map_));
   EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
   receive(100300, true);
+  EXPECT_FALSE(map_->isCurrent());
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+  EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
   update();
   EXPECT_TRUE(map_->isCurrent());
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyAppliesRecoveredObstacleWithoutPlanningGap)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  receive(99950, true);
+  update();
+  ASSERT_NE(LETHAL_OBSTACLE, obstacleCost());
+  setTime(100300);
+  update();
+  ASSERT_FALSE(map_->isCurrent());
+  ASSERT_TRUE(isCurrentForPlanning(*map_));
+  receive(100300);
+  EXPECT_FALSE(map_->isCurrent());
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+  EXPECT_NE(LETHAL_OBSTACLE, obstacleCost());
+  update();
+  EXPECT_TRUE(map_->isCurrent());
+  EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyRecoveryDoesNotMaskNewFailureOrPendingTransform)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  receive(99950);
+  update();
+  setTime(100300);
+  update();
+  receive(100300);
+  ASSERT_TRUE(isCurrentForPlanning(*map_));
+  auto pending = std::make_shared<sensor_msgs::msg::PointCloud2>(
+    cloud(100300, {obstacle()}, "missing_sensor_frame"));
+  layer_->observeIncomingPointCloud(pending);
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  layer_->pointCloud2Callback(pending, layer_->buffer());
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  setTime(100310);
+  receive(100310);
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  update();
   EXPECT_TRUE(isCurrentForPlanning(*map_));
 }
 

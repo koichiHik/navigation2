@@ -221,6 +221,7 @@ private:
   bool missing_input_warning_only_ = false;
   bool notification_hard_failure_ = false;
   bool filter_input_pending_ = false;
+  bool missing_input_recovery_pending_ = false;
   sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_filter_input_;
   int64_t last_clock_ns_ = -1;
   int64_t last_enqueued_capture_ns_ = 0;

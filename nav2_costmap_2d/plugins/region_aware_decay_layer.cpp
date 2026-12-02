@@ -497,6 +497,7 @@ void RegionAwareDecayLayer::clearInput()
   last_enqueued_generation_ = 0;
   latest_filter_input_.reset();
   filter_input_pending_ = false;
+  missing_input_recovery_pending_ = false;
   notification_hard_failure_ = false;
   for (auto & notifier : observation_notifiers_) {
     notifier->clear();
@@ -612,6 +613,8 @@ void RegionAwareDecayLayer::pointCloud2Callback(
   if (message == latest_filter_input_) {filter_input_pending_ = false;}
   checkClock();
   buffer->lock();
+  const bool recovering_missing_input =
+    !notification_hard_failure_ && buffer->isMissingOrStaleOnly();
   buffer->bufferCloud(*message);
   std::vector<Observation> observations;
   ObservationBufferWithBase::Freshness freshness;
@@ -625,6 +628,7 @@ void RegionAwareDecayLayer::pointCloud2Callback(
     latest_snapshot_.reset();
     pending_observations_.clear();
     update_pending_ = false;
+    missing_input_recovery_pending_ = false;
     current_ = false;
     RCLCPP_WARN(logger_, "RegionAwareDecayLayer rejected observation; retained grid is unavailable");
     return;
@@ -640,6 +644,7 @@ void RegionAwareDecayLayer::pointCloud2Callback(
     latest_snapshot_.reset();
     pending_observations_.clear();
     update_pending_ = false;
+    missing_input_recovery_pending_ = false;
     current_ = false;
     buffer->invalidate();
     notification_hard_failure_ = true;
@@ -655,6 +660,8 @@ void RegionAwareDecayLayer::pointCloud2Callback(
   event->source = source_name_;
   queue_.push_back(event);
   latest_snapshot_ = event;
+  missing_input_recovery_pending_ =
+    missing_input_recovery_pending_ || recovering_missing_input;
   last_enqueued_capture_ns_ = freshness.capture_ns;
   last_enqueued_generation_ = freshness.generation;
   queue_high_watermark_ = std::max(queue_high_watermark_, queue_.size());
@@ -1025,6 +1032,7 @@ void RegionAwareDecayLayer::updateCosts(
     applied_observations_ = pending_observations_;
     update_pending_ = false;
     current_ = true;
+    missing_input_recovery_pending_ = false;
     logDiagnostics(pending_processed_, bounds_update_ms_ +
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
   }
@@ -1054,7 +1062,13 @@ bool RegionAwareDecayLayer::canPlanWithoutFreshObservation() const
   {
     return false;
   }
-  return observation_buffers_.front()->isMissingOrStaleOnly();
+  const auto & buffer = observation_buffers_.front();
+  if (buffer->isMissingOrStaleOnly()) {return true;}
+  // A normally accepted recovery must not revoke the missing-input allowance
+  // before updateCosts applies it. Keep using the retained grid in that gap;
+  // isCurrent() stays strict, and failed/untransformed input is still rejected.
+  return missing_input_recovery_pending_ && !queue_.empty() && latest_snapshot_ &&
+         buffer->isCurrent(latest_snapshot_->freshness.observation);
 }
 
 void RegionAwareDecayLayer::activate()
