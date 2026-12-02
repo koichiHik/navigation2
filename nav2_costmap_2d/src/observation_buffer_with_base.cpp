@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <list>
 #include <stdexcept>
 #include <string>
@@ -49,6 +50,32 @@
 using namespace std::chrono_literals;
 
 namespace nav2_costmap_2d {
+namespace {
+// Apply the existing layout/coordinate checks to a rejected old packet too,
+// without accepting it or changing the normal observation path.
+bool validCloudData(const sensor_msgs::msg::PointCloud2 & cloud) {
+  if (cloud.header.frame_id.empty() || cloud.height == 0 || cloud.point_step == 0 ||
+      static_cast<uint64_t>(cloud.width) * cloud.point_step != cloud.row_step ||
+      static_cast<uint64_t>(cloud.row_step) * cloud.height != cloud.data.size()) {
+    return false;
+  }
+  for (const auto * name : {"x", "y", "z"}) {
+    const auto field = std::find_if(cloud.fields.begin(), cloud.fields.end(),
+        [name](const sensor_msgs::msg::PointField & f) {return f.name == name;});
+    if (field == cloud.fields.end() || field->datatype != sensor_msgs::msg::PointField::FLOAT32 ||
+        field->count != 1 || static_cast<uint64_t>(field->offset) + sizeof(float) > cloud.point_step) {
+      return false;
+    }
+    for (size_t offset = field->offset; offset < cloud.data.size(); offset += cloud.point_step) {
+      float value;
+      std::memcpy(&value, cloud.data.data() + offset, sizeof(value));
+      if (!std::isfinite(value)) {return false;}
+    }
+  }
+  return true;
+}
+}  // namespace
+
 ObservationBufferWithBase::ObservationBufferWithBase(
     const nav2_util::LifecycleNode::WeakPtr& parent, std::string topic_name,
     double observation_keep_time, double expected_update_rate,
@@ -94,7 +121,15 @@ void ObservationBufferWithBase::bufferCloud(
       (stamp <= 0 || cloud.header.stamp.nanosec >= 1000000000u || stamp > received ||
        received - stamp >= max_observation_age_.nanoseconds() ||
        (latest_.valid && stamp <= latest_.capture_ns))) {
-    invalidate();
+    InputFailure reason = InputFailure::Stale;
+    if (!validCloudData(cloud)) {
+      reason = InputFailure::InvalidData;
+    } else if (stamp <= 0 || cloud.header.stamp.nanosec >= 1000000000u || stamp > received) {
+      reason = InputFailure::Clock;
+    } else if (latest_.valid && stamp <= latest_.capture_ns) {
+      reason = InputFailure::OutOfOrder;
+    }
+    invalidate(reason);
     return;
   }
 
@@ -193,8 +228,13 @@ void ObservationBufferWithBase::bufferCloud(
     modifier.resize(point_count);
     observation_cloud.header.stamp = cloud.header.stamp;
     observation_cloud.header.frame_id = global_frame_cloud.header.frame_id;
+  } catch (const tf2::TransformException & ex) {
+    invalidate(InputFailure::Transform);
+    RCLCPP_WARN(logger_, "Cannot buffer observation from %s: %s",
+        topic_name_.c_str(), ex.what());
+    return;
   } catch (const std::exception & ex) {
-    invalidate();
+    invalidate(InputFailure::InvalidData);
     RCLCPP_WARN(logger_, "Cannot buffer observation from %s: %s",
         topic_name_.c_str(), ex.what());
     return;
@@ -204,6 +244,7 @@ void ObservationBufferWithBase::bufferCloud(
   observation_list_.push_front(candidate);
   latest_ = Freshness{stamp, received, true, generation_};
   input_valid_ = true;
+  input_failure_ = InputFailure::None;
 
   // we'll also remove any stale observations from the list
   purgeStaleObservations();
@@ -273,8 +314,28 @@ bool ObservationBufferWithBase::isCurrent(const Freshness & applied) const {
        now - applied.capture_ns < max_observation_age_.nanoseconds());
 }
 
-void ObservationBufferWithBase::invalidate() {
+bool ObservationBufferWithBase::isMissingOrStaleOnly() const {
   std::lock_guard<std::recursive_mutex> guard(lock_);
+  if (input_failure_ == InputFailure::Missing || input_failure_ == InputFailure::Stale) {
+    return true;
+  }
+  if (input_failure_ != InputFailure::None || !input_valid_ || !latest_.valid) {
+    return false;
+  }
+  const auto now = clock_->now().nanoseconds();
+  if (now < latest_.received_ns || now < latest_.capture_ns) {return false;}
+  return (expected_update_rate_.nanoseconds() > 0 &&
+          now - latest_.received_ns >= expected_update_rate_.nanoseconds()) ||
+         (max_observation_age_.nanoseconds() > 0 &&
+          now - latest_.capture_ns >= max_observation_age_.nanoseconds());
+}
+
+void ObservationBufferWithBase::invalidate(const InputFailure reason) {
+  std::lock_guard<std::recursive_mutex> guard(lock_);
+  if (reason != InputFailure::Stale || input_failure_ == InputFailure::None ||
+      input_failure_ == InputFailure::Missing || input_failure_ == InputFailure::Stale) {
+    input_failure_ = reason;
+  }
   input_valid_ = false;
   ++generation_;
 }
@@ -284,5 +345,6 @@ void ObservationBufferWithBase::resetLastUpdated() {
   observation_list_.clear();
   latest_ = Freshness{};
   invalidate();
+  input_failure_ = InputFailure::Missing;
 }
 }  // namespace nav2_costmap_2d

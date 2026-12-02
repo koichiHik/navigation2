@@ -61,6 +61,10 @@ namespace nav2_costmap_2d
 class ObservationBufferWithBase
 {
 public:
+  enum class InputFailure
+  {
+    None, Missing, Stale, InvalidData, Transform, Clock, OutOfOrder, Other
+  };
   /**
    * @brief  Constructs an observation buffer
    * @param  topic_name The topic of the observations, used as an identifier for error and warning messages
@@ -126,8 +130,12 @@ public:
   // Evaluate the observation actually applied to the grid, not a newer arrival.
   bool isCurrent(const Freshness & applied) const;
 
+  // Diagnostic only: never makes an expired observation current. Hard failures
+  // remain latched until a normally accepted fresh observation replaces them.
+  bool isMissingOrStaleOnly() const;
+
   // Keep the last successful observation, but make it unavailable after an error.
-  void invalidate();
+  void invalidate(InputFailure reason = InputFailure::Other);
 
   /**
    * @brief  Lock the observation buffer
@@ -164,6 +172,7 @@ private:
   const rclcpp::Duration max_observation_age_;
   Freshness latest_;
   bool input_valid_ = false;
+  InputFailure input_failure_ = InputFailure::Missing;
   uint64_t generation_ = 0;
   std::string global_frame_;
   std::string sensor_frame_;

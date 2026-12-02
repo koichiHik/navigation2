@@ -13,6 +13,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -23,6 +24,8 @@
 #include "sensor_msgs/point_cloud2_iterator.hpp"
 #include "nav2_costmap_2d/obstacle_decay_layer.hpp"
 #include "nav2_costmap_2d/region_aware_decay_layer.hpp"
+#include "nav2_costmap_2d/planning_currentness.hpp"
+#include "tf2_ros/create_timer_ros.h"
 
 namespace nav2_costmap_2d
 {
@@ -2036,6 +2039,255 @@ TEST_F(RegionAwareDecayLayerTest, OneOfOneModeKeepsFreshnessTiedToTheAppliedObse
   update();
   EXPECT_TRUE(map_->isCurrent());
   EXPECT_EQ(FREE_SPACE, obstacleCost());
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyRequiresExplicitOptIn)
+{
+  EXPECT_FALSE(layer_->canPlanWithoutFreshObservation());
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  receive(99950);
+  update();
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+  setTime(100300);
+  update();
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyPreservesMissingStaleAndRetainedObstacleState)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  EXPECT_FALSE(map_->isCurrent());
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+  update();
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+  receive(99950);
+  // An accepted but unapplied observation is not missing or expired.
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  update();
+  ASSERT_TRUE(map_->isCurrent());
+  ASSERT_EQ(LETHAL_OBSTACLE, obstacleCost());
+  setTime(100300);
+  update();
+  EXPECT_FALSE(map_->isCurrent());
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+  EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+  receive(100300, true);
+  update();
+  EXPECT_TRUE(map_->isCurrent());
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyDoesNotMaskAnotherLayerOrFilter)
+{
+  class OtherLayer : public Layer
+  {
+  public:
+    OtherLayer() {enabled_ = true; current_ = false;}
+    void reset() override {}
+    bool isClearable() override {return false;}
+    void updateBounds(double, double, double, double *, double *, double *, double *) override {}
+    void updateCosts(Costmap2D &, int, int, int, int) override {}
+    void setCurrent(bool value) {current_ = value;}
+    void setEnabled(bool value) {enabled_ = value;}
+  };
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  auto other = std::make_shared<OtherLayer>();
+  auto filter = std::make_shared<OtherLayer>();
+  map_->addPlugin(other);
+  map_->addFilter(filter);
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  other->setCurrent(true);
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  filter->setCurrent(true);
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+  other->setCurrent(false);
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  other->setEnabled(false);
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyKeepsMalformedExpiredCloudFailureUntilFreshRecovery)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  auto malformed = cloud(99000, {obstacle()});
+  malformed.fields.clear();
+  receiveMessage(malformed);
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  setTime(101000);
+  // An otherwise valid expired packet cannot erase the format failure.
+  receive(100000);
+  update();
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  receive(101000);
+  update();
+  EXPECT_TRUE(map_->isCurrent());
+  setTime(101300);
+  update();
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyAcceptsOnlyPurelyExpiredPacket)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  receive(99000);
+  update();
+  EXPECT_FALSE(map_->isCurrent());
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+  auto nonfinite = cloud(99000, {obstacle()});
+  sensor_msgs::PointCloud2Iterator<float> x(nonfinite, "x");
+  *x = std::numeric_limits<float>::quiet_NaN();
+  receiveMessage(nonfinite);
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyKeepsTransformFailureUntilFreshRecovery)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  receiveMessage(cloud(99950, {obstacle()}, "missing_sensor_frame"));
+  setTime(101000);
+  update();
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  receive(101000);
+  update();
+  EXPECT_TRUE(map_->isCurrent());
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyDoesNotConfuseUnemittedFilterInputWithSourceSilence)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  auto missing_tf = std::make_shared<sensor_msgs::msg::PointCloud2>(
+    cloud(99950, {obstacle()}, "missing_sensor_frame"));
+  layer_->observeIncomingPointCloud(missing_tf);
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  setTime(101000);
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  auto recovered = std::make_shared<sensor_msgs::msg::PointCloud2>(cloud(101000, {obstacle()}));
+  layer_->observeIncomingPointCloud(recovered);
+  layer_->pointCloud2Callback(recovered, layer_->buffer());
+  update();
+  EXPECT_TRUE(map_->isCurrent());
+  setTime(101300);
+  update();
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyLateDeliveryDoesNotClearNewerPendingInput)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  auto older = std::make_shared<sensor_msgs::msg::PointCloud2>(cloud(99900, {obstacle()}));
+  auto newer = std::make_shared<sensor_msgs::msg::PointCloud2>(cloud(99950, {obstacle()}));
+  layer_->observeIncomingPointCloud(older);
+  layer_->observeIncomingPointCloud(newer);
+  layer_->pointCloud2Callback(older, layer_->buffer());
+  update();
+  setTime(100300);
+  update();
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyKeepsClockFailureUntilFreshRecovery)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  receive(99950);
+  update();
+  setTime(99000);
+  EXPECT_FALSE(layer_->canPlanWithoutFreshObservation());
+  update();
+  setTime(101000);
+  update();
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  receive(101000);
+  update();
+  EXPECT_TRUE(map_->isCurrent());
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyKeepsQueueOverflowUntilFreshRecovery)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true),
+    rclcpp::Parameter("obstacles.observation_queue_size", 1)});
+  receive(99900);
+  receive(99950);
+  setTime(101000);
+  update();
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  receive(101000);
+  update();
+  EXPECT_TRUE(map_->isCurrent());
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyDoesNotRelaxDeactivatedLayer)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  layer_->deactivate();
+  EXPECT_FALSE(layer_->canPlanWithoutFreshObservation());
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyRosWrapperRetainsRobotPoseTransformRequirement)
+{
+  class CostmapWrapper : public Costmap2DROS
+  {
+  public:
+    CostmapWrapper() : Costmap2DROS("warning_only_tf_test") {}
+    void install(std::unique_ptr<LayeredCostmap> map, tf2_ros::Buffer * buffer)
+    {
+      layered_costmap_ = std::move(map);
+      tf_buffer_ = std::shared_ptr<tf2_ros::Buffer>(buffer, [](tf2_ros::Buffer *) {});
+      global_frame_ = "map";
+      robot_base_frame_ = "base_link";
+      transform_tolerance_ = 0.0;
+    }
+    std::unique_ptr<LayeredCostmap> releaseMap() {return std::move(layered_costmap_);}
+  };
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  CostmapWrapper wrapper;
+  wrapper.install(std::move(map_), tf_.get());
+  EXPECT_FALSE(isCurrentForPlanning(wrapper));
+  geometry_msgs::msg::TransformStamped transform;
+  transform.header.frame_id = "map";
+  transform.child_frame_id = "base_link";
+  transform.header.stamp = rclcpp::Time(100000000000LL, RCL_ROS_TIME);
+  transform.transform.rotation.w = 1.0;
+  tf_->setTransform(transform, "test", false);
+  EXPECT_TRUE(isCurrentForPlanning(wrapper));
+  tf_->clear();
+  EXPECT_FALSE(isCurrentForPlanning(wrapper));
+  map_ = wrapper.releaseMap();
+}
+
+TEST_F(RegionAwareDecayLayerTest, WarningOnlyActualFilterTracksUndeliveredAndImmediateMessages)
+{
+  configure({rclcpp::Parameter("obstacles.missing_input_warning_only", true)});
+  tf_->setCreateTimerInterface(std::make_shared<tf2_ros::CreateTimerROS>(
+      node_->get_node_base_interface(), node_->get_node_timers_interface()));
+  auto publisher = node_->create_publisher<sensor_msgs::msg::PointCloud2>(
+    "camera", rclcpp::SensorDataQoS());
+  publisher->on_activate();
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_->get_node_base_interface());
+  const auto wait_until = [&](const auto & predicate) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+        executor.spin_some();
+        update();
+        std::this_thread::yield();
+      }
+      return predicate();
+    };
+  ASSERT_TRUE(wait_until([&] {return publisher->get_subscription_count() > 0;}));
+  publisher->publish(cloud(99950, {obstacle()}, "missing_sensor_frame"));
+  ASSERT_TRUE(wait_until([&] {return !layer_->canPlanWithoutFreshObservation();}));
+  setTime(101000);
+  executor.spin_some();
+  update();
+  EXPECT_FALSE(isCurrentForPlanning(*map_));
+  publisher->publish(cloud(101000, {obstacle()}));
+  ASSERT_TRUE(wait_until([&] {return map_->isCurrent();}));
+  setTime(101300);
+  update();
+  EXPECT_FALSE(map_->isCurrent());
+  EXPECT_TRUE(isCurrentForPlanning(*map_));
+  executor.remove_node(node_->get_node_base_interface());
 }
 
 TEST_F(RegionAwareDecayLayerTest, BenchmarkReportsSyntheticTenHertzReplayAtFiveHertzUpdates)

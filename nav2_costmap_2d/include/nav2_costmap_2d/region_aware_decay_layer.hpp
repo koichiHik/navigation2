@@ -59,6 +59,7 @@
 #include "nav2_costmap_2d/layered_costmap.hpp"
 #include "nav2_costmap_2d/observation_buffer_with_base.hpp"
 #include "nav2_costmap_2d/footprint.hpp"
+#include "nav2_costmap_2d/planning_observation_status.hpp"
 
 namespace nav2_costmap_2d
 {
@@ -70,7 +71,7 @@ namespace nav2_costmap_2d
  * The current implementation accepts one PointCloud2 marking source, with no
  * raytracing and observation_persistence == 0. Unsupported modes fail startup.
  */
-class RegionAwareDecayLayer : public CostmapLayer
+class RegionAwareDecayLayer : public CostmapLayer, public PlanningObservationStatus
 {
 public:
   RegionAwareDecayLayer() = default;
@@ -89,11 +90,15 @@ public:
   void deactivate() override;
   void reset() override;
   bool isCurrent() const override;
+  // Opt-in planning policy only; isCurrent() and the retained grid stay unchanged.
+  bool canPlanWithoutFreshObservation() const override;
   bool isClearable() override {return true;}
 
   void pointCloud2Callback(
     sensor_msgs::msg::PointCloud2::ConstSharedPtr message,
     const std::shared_ptr<ObservationBufferWithBase> & buffer);
+  // Called before MessageFilter::add(), including packets the filter never emits.
+  void observeIncomingPointCloud(sensor_msgs::msg::PointCloud2::ConstSharedPtr message);
   void resetBuffersLastUpdated();
   rcl_interfaces::msg::SetParametersResult dynamicParametersCallback(
     std::vector<rclcpp::Parameter> parameters);
@@ -184,6 +189,7 @@ private:
   std::vector<std::shared_ptr<message_filters::SubscriberBase<rclcpp_lifecycle::LifecycleNode>>>
   observation_subscribers_;
   std::vector<std::shared_ptr<tf2_ros::MessageFilterBase>> observation_notifiers_;
+  std::vector<message_filters::Connection> observation_connections_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr dyn_params_handler_;
   rclcpp::Clock::SharedPtr clock_;
   std::shared_ptr<const QueuedObservation> latest_snapshot_;
@@ -212,6 +218,10 @@ private:
   bool rolling_window_ = false;
   bool update_pending_ = false;
   bool active_ = false;
+  bool missing_input_warning_only_ = false;
+  bool notification_hard_failure_ = false;
+  bool filter_input_pending_ = false;
+  sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_filter_input_;
   int64_t last_clock_ns_ = -1;
   int64_t last_enqueued_capture_ns_ = 0;
   uint64_t last_enqueued_generation_ = 0;

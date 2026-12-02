@@ -70,3 +70,9 @@ ament_add_gtest(region_aware_decay_layer_test region_aware_decay_layer_test.cpp)
 target_link_libraries(region_aware_decay_layer_test
   nav2_costmap_2d_core layers
 )
+
+# Deliberately do not link layers: pluginlib must own its first load, matching
+# the planner process that uses only the optional header-only policy interface.
+ament_add_gtest(planning_currentness_plugin_test planning_currentness_plugin_test.cpp)
+target_link_libraries(planning_currentness_plugin_test nav2_costmap_2d_core)
+add_dependencies(planning_currentness_plugin_test layers)
