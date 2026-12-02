@@ -39,3 +39,10 @@ ament_add_test(test_bond
   ENV
     TEST_EXECUTABLE=$<TARGET_FILE:test_bond_gtest>
 )
+
+ament_add_gtest(test_lifecycle_manager_ownership
+  test_lifecycle_manager_ownership.cpp
+  TIMEOUT 30
+)
+target_link_libraries(test_lifecycle_manager_ownership ${library_name})
+ament_target_dependencies(test_lifecycle_manager_ownership ${dependencies})

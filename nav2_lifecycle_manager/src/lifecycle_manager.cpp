@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
+#include "nav2_util/node_utils.hpp"
 
 using namespace std::chrono_literals;
 using namespace std::placeholders;
@@ -161,9 +162,31 @@ void
 LifecycleManager::createLifecycleServiceClients()
 {
   message("Creating and initializing lifecycle service clients");
+  // Clients retain their node, so using shared_from_this() here makes the
+  // manager own itself through node_map_. Its executor can then outlive the
+  // component library during container teardown. Give the clients an owned
+  // helper in the same namespace and context instead.
+  std::vector<std::string> arguments{"--ros-args"};
+  for (const auto & node_name : node_names_) {
+    for (const auto & service : {"change_state", "get_state"}) {
+      const auto name = node_name + "/" + service;
+      arguments.push_back("-r");
+      arguments.push_back(
+        name + ":=" + get_node_services_interface()->resolve_service_name(name));
+    }
+  }
+  const auto options = rclcpp::NodeOptions()
+    .context(get_node_base_interface()->get_context())
+    .use_global_arguments(false)
+    .start_parameter_services(false)
+    .start_parameter_event_publisher(false)
+    .arguments(arguments);
+  auto client_node = std::make_shared<rclcpp::Node>(
+    nav2_util::generate_internal_node_name(std::string(get_name()) + "_client"),
+    get_namespace(), options);
   for (auto & node_name : node_names_) {
     node_map_[node_name] =
-      std::make_shared<LifecycleServiceClient>(node_name, shared_from_this());
+      std::make_shared<LifecycleServiceClient>(node_name, client_node);
   }
 }
 
