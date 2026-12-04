@@ -61,6 +61,10 @@ namespace
 {
 constexpr int kMaximumHistory = 1024;
 constexpr int kMaximumQueue = 65536;
+// Bound optional work/storage. Invalid optional settings fall back to the
+// unchanged single-cell policy, without changing existing configuration checks.
+constexpr int64_t kMaximumConfirmationRadiusCells = 32;
+constexpr size_t kMaximumObservationHistoryBytes = 4 * 1024 * 1024;
 
 void require(bool condition, const std::string & reason)
 {
@@ -220,6 +224,25 @@ void RegionAwareDecayLayer::onInitialize()
   declareParameter("free_min_misses", rclcpp::ParameterValue(1));
   declareParameter("free_window", rclcpp::ParameterValue(1));
   declareParameter("observation_queue_size", rclcpp::ParameterValue(64));
+  // Dynamic typing only permits a malformed optional override to fall back to
+  // radius zero. The existing parameter callback still forbids runtime changes.
+  const auto radius_name = getFullName("occupy_confirmation_radius_cells");
+  if (!node->has_parameter(radius_name)) {
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.dynamic_typing = true;
+    node->declare_parameter(radius_name, rclcpp::ParameterValue(0), descriptor);
+  }
+  local_params_.insert("occupy_confirmation_radius_cells");
+  const auto radius = node->get_parameter(radius_name);
+  if (radius.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER &&
+    radius.as_int() >= 0 && radius.as_int() <= kMaximumConfirmationRadiusCells)
+  {
+    occupy_confirmation_radius_cells_ = static_cast<int>(radius.as_int());
+  } else {
+    occupy_confirmation_radius_cells_ = 0;
+    RCLCPP_WARN(logger_,
+      "RegionAwareDecayLayer invalid occupy_confirmation_radius_cells; using legacy radius 0");
+  }
   declareParameter("blind_region_names", rclcpp::ParameterValue(std::vector<std::string>{}));
   declareParameter("blind_persistence.enabled", rclcpp::ParameterValue(false));
   declareParameter("blind_persistence.tau_s", rclcpp::ParameterValue(1.0));
@@ -439,10 +462,10 @@ void RegionAwareDecayLayer::onInitialize()
     std::bind(&RegionAwareDecayLayer::dynamicParametersCallback, this, std::placeholders::_1));
   current_ = false;
   RCLCPP_INFO(logger_,
-    "RegionAwareDecayLayer source=%s queue=%zu a=%u/%u b=%u/%u regions=%zu "
+    "RegionAwareDecayLayer source=%s queue=%zu a=%u/%u b=%u/%u regions=%zu radius_cells=%d "
     "blind_persistence=%s tau_s=%.3f alpha=%.3f min_hold_seconds=%.3f gamma=%.3f",
     topic.c_str(), observation_queue_size_, occupy_min_hits_, occupy_window_,
-    free_min_misses_, free_window_, blind_regions_.size(),
+    free_min_misses_, free_window_, blind_regions_.size(), occupy_confirmation_radius_cells_,
     blind_persistence_enabled_ ? "true" : "false", persistence_tau_s_, persistence_alpha_,
     persistence_min_hold_seconds_, persistence_gamma_);
 }
@@ -575,6 +598,11 @@ void RegionAwareDecayLayer::clearHistories()
   for (auto & cell : cells_) {
     cell = CellHistory{};
   }
+  observation_sequence_ = 0;
+  for (auto & frame : observation_history_) {
+    frame.observation = 0;
+    std::fill(frame.hits.begin(), frame.hits.end(), uint8_t{0});
+  }
 }
 
 bool RegionAwareDecayLayer::checkClock()
@@ -676,7 +704,98 @@ void RegionAwareDecayLayer::matchSize()
   cells_.clear();
   cells_.resize(static_cast<size_t>(size_x_) * size_y_);
   point_counts_.assign(cells_.size(), 0);
+  initializeObservationHistory();
   clearInput();
+}
+
+void RegionAwareDecayLayer::initializeObservationHistory()
+{
+  observation_history_.clear();
+  observation_shift_buffer_.clear();
+  observation_sequence_ = 0;
+  if (occupy_confirmation_radius_cells_ == 0) {
+    return;
+  }
+  if (cells_.size() > kMaximumObservationHistoryBytes / occupy_window_) {
+    occupy_confirmation_radius_cells_ = 0;
+    RCLCPP_WARN(logger_,
+      "RegionAwareDecayLayer optional observation history too large; using legacy radius 0");
+    return;
+  }
+  try {
+    observation_history_.resize(occupy_window_);
+    for (auto & frame : observation_history_) {
+      frame.hits.assign(cells_.size(), 0);
+    }
+    observation_shift_buffer_.assign(cells_.size(), 0);
+  } catch (const std::bad_alloc &) {
+    observation_history_.clear();
+    observation_shift_buffer_.clear();
+    occupy_confirmation_radius_cells_ = 0;
+    RCLCPP_WARN(logger_,
+      "RegionAwareDecayLayer optional observation history unavailable; using legacy radius 0");
+  }
+}
+
+void RegionAwareDecayLayer::recordObservationHistory()
+{
+  if (observation_history_.empty()) {
+    return;
+  }
+  ++observation_sequence_;
+  auto & frame = observation_history_[(observation_sequence_ - 1) % observation_history_.size()];
+  frame.observation = observation_sequence_;
+  for (size_t index = 0; index < cells_.size(); ++index) {
+    frame.hits[index] = point_counts_[index] >= static_cast<unsigned int>(obstacle_pointcount_);
+  }
+}
+
+void RegionAwareDecayLayer::clearObservationHistoryCell(size_t index)
+{
+  cells_[index].confirm_after_observation = observation_sequence_;
+  for (auto & frame : observation_history_) {
+    frame.hits[index] = 0;
+  }
+}
+
+bool RegionAwareDecayLayer::confirmedByNeighborhood(size_t index) const
+{
+  if (observation_history_.empty()) {
+    return false;
+  }
+  // The caller requires an actual hit now; only earlier observation frames may
+  // supply additional votes. Never use occupancy, retention or another sensor.
+  unsigned int votes = 1;
+  const int x = static_cast<int>(index % size_x_);
+  const int y = static_cast<int>(index / size_x_);
+  const int radius = occupy_confirmation_radius_cells_;
+  const int min_x = std::max(0, x - radius);
+  const int min_y = std::max(0, y - radius);
+  const int max_x = std::min(static_cast<int>(size_x_) - 1, x + radius);
+  const int max_y = std::min(static_cast<int>(size_y_) - 1, y + radius);
+  for (size_t age = 1; age < observation_history_.size() && age < observation_sequence_; ++age) {
+    const uint64_t sequence = observation_sequence_ - age;
+    if (sequence <= cells_[index].confirm_after_observation) {
+      break;
+    }
+    const auto & frame = observation_history_[(sequence - 1) % observation_history_.size()];
+    if (frame.observation != sequence) {
+      continue;
+    }
+    bool hit = false;
+    for (int my = min_y; my <= max_y && !hit; ++my) {
+      for (int mx = min_x; mx <= max_x; ++mx) {
+        if (frame.hits[getIndex(mx, my)]) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    if (hit && ++votes >= occupy_min_hits_) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void RegionAwareDecayLayer::updateOrigin(double new_origin_x, double new_origin_y)
@@ -693,6 +812,9 @@ void RegionAwareDecayLayer::updateOrigin(double new_origin_x, double new_origin_
     return;
   }
   std::vector<CellHistory> shifted(cells_.size());
+  for (auto & cell : shifted) {
+    cell.confirm_after_observation = observation_sequence_;
+  }
   for (int y = 0; y < static_cast<int>(size_y_); ++y) {
     const int previous_y = y + dy;
     if (previous_y < 0 || previous_y >= static_cast<int>(size_y_)) {
@@ -704,6 +826,22 @@ void RegionAwareDecayLayer::updateOrigin(double new_origin_x, double new_origin_
         shifted[getIndex(x, y)] = std::move(cells_[getIndex(previous_x, previous_y)]);
       }
     }
+  }
+  for (auto & frame : observation_history_) {
+    std::fill(observation_shift_buffer_.begin(), observation_shift_buffer_.end(), uint8_t{0});
+    for (int y = 0; y < static_cast<int>(size_y_); ++y) {
+      const int previous_y = y + dy;
+      if (previous_y < 0 || previous_y >= static_cast<int>(size_y_)) {
+        continue;
+      }
+      for (int x = 0; x < static_cast<int>(size_x_); ++x) {
+        const int previous_x = x + dx;
+        if (previous_x >= 0 && previous_x < static_cast<int>(size_x_)) {
+          observation_shift_buffer_[getIndex(x, y)] = frame.hits[getIndex(previous_x, previous_y)];
+        }
+      }
+    }
+    frame.hits.swap(observation_shift_buffer_);
   }
   Costmap2D::updateOrigin(new_origin_x, new_origin_y);
   cells_.swap(shifted);
@@ -717,7 +855,9 @@ void RegionAwareDecayLayer::clearArea(int start_x, int start_y, int end_x, int e
     for (int x = 0; x < static_cast<int>(size_x_); ++x) {
       const bool inside = x > start_x && x < end_x && y > start_y && y < end_y;
       if (inside != invert) {
-        cells_[getIndex(x, y)] = CellHistory{};
+        const auto index = getIndex(x, y);
+        cells_[index] = CellHistory{};
+        clearObservationHistoryCell(index);
       }
     }
   }
@@ -731,6 +871,11 @@ void RegionAwareDecayLayer::createHitMask(const Observation & observation)
 {
   point_counts_.assign(cells_.size(), 0);
   const auto & cloud = *observation.cloud_;
+  // Humble's iterator takes data.front()/back() even for an empty cloud.
+  // An accepted empty observation is a miss everywhere, with no iterators.
+  if (cloud.data.empty()) {
+    return;
+  }
   const double maximum_distance = observation.obstacle_max_range_ * observation.obstacle_max_range_;
   const double minimum_distance = observation.obstacle_min_range_ * observation.obstacle_min_range_;
   sensor_msgs::PointCloud2ConstIterator<float> x(cloud, "x"), y(cloud, "y"), z(cloud, "z");
@@ -858,6 +1003,7 @@ void RegionAwareDecayLayer::applyObservation(
   double robot_yaw, int64_t observation_ns)
 {
   createHitMask(*event.observation);
+  recordObservationHistory();
   for (size_t index = 0; index < cells_.size(); ++index) {
     auto & cell = cells_[index];
     const bool hit = point_counts_[index] >= static_cast<unsigned int>(obstacle_pointcount_);
@@ -871,7 +1017,7 @@ void RegionAwareDecayLayer::applyObservation(
     }
     if (!cell.occupied) {
       cell.a.append(hit, occupy_window_);
-      if (cell.a.count >= occupy_min_hits_) {
+      if (cell.a.count >= occupy_min_hits_ || (hit && confirmedByNeighborhood(index))) {
         cell.occupied = true;
         cell.b.clear();
         if (blind_persistence_enabled_) {
@@ -885,6 +1031,7 @@ void RegionAwareDecayLayer::applyObservation(
       if (!hit && mayFree(index, robot_x, robot_y, robot_yaw, observation_ns)) {
         cell.occupied = false;
         cell.a.clear();
+        cell.confirm_after_observation = observation_sequence_;
         if (blind_persistence_enabled_) {
           cell.persistence = 0.0;
           cell.hold_deadlines_ns.clear();
@@ -932,6 +1079,7 @@ void RegionAwareDecayLayer::clearFootprintHistory()
   for (const auto & location : polygon_cells) {
     const auto index = getIndex(location.x, location.y);
     cells_[index] = CellHistory{};
+    clearObservationHistoryCell(index);
     costmap_[index] = FREE_SPACE;
   }
 }

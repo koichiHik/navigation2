@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -77,6 +78,21 @@ public:
   }
 
   size_t queuedObservations() const {return this->queue_.size();}
+
+  uint64_t observationSequence() const {return this->observation_sequence_;}
+
+  bool rawHitAt(size_t age, double x, double y) const
+  {
+    if (age >= this->observation_history_.size() || age >= this->observation_sequence_) {
+      return false;
+    }
+    unsigned int mx, my;
+    if (!this->worldToMap(x, y, mx, my)) {return false;}
+    const auto sequence = this->observation_sequence_ - age;
+    const auto & frame = this->observation_history_[(sequence - 1) % this->observation_history_.size()];
+    return frame.observation == sequence && frame.hits[this->getIndex(mx, my)];
+  }
+
 };
 
 Parameters region(
@@ -202,6 +218,30 @@ protected:
     initializeLayer(rolling, track_unknown);
   }
 
+  void configureNeighbor(const Parameters & overrides = {})
+  {
+    Parameters params{
+      rclcpp::Parameter("obstacles.occupy_confirmation_radius_cells", 3),
+      rclcpp::Parameter("obstacles.occupy_min_hits", 2),
+      rclcpp::Parameter("obstacles.occupy_window", 3),
+      rclcpp::Parameter("obstacles.free_min_misses", 2),
+      rclcpp::Parameter("obstacles.free_window", 3)};
+    append(params, overrides);
+    configure(params);
+  }
+
+  static XYZ shiftedObstacle(int x, int y)
+  {
+    auto p = obstacle(); p[0] += x * .05f; p[1] += y * .05f; return p;
+  }
+
+  void clearCell(const XYZ & point)
+  {
+    unsigned int mx, my;
+    ASSERT_TRUE(layer_->worldToMap(point[0], point[1], mx, my));
+    layer_->clearArea(mx - 1, my - 1, mx + 1, my + 1, false);
+  }
+
   void initializeLayer(bool rolling = true, bool track_unknown = false)
   {
     map_ = std::make_unique<LayeredCostmap>("map", rolling, track_unknown);
@@ -241,6 +281,9 @@ protected:
     sensor_msgs::PointCloud2Modifier modifier(message);
     modifier.setPointCloud2FieldsByString(1, "xyz");
     modifier.resize(points.size());
+    if (points.empty()) {
+      return message;
+    }
     sensor_msgs::PointCloud2Iterator<float> x(message, "x"), y(message, "y"), z(message, "z");
     for (const auto & point : points) {
       *x = point[0];
@@ -2376,5 +2419,382 @@ TEST_F(RegionAwareDecayLayerTest, BenchmarkReportsSyntheticTenHertzReplayAtFiveH
             << median << " us, p95=" << p95 << " us, max=" << maximum
             << " us, replay CPU=" << cpu_ms << " ms" << std::endl;
   // Real hardware timing and stopping/recovery acceptance still require recorded and live runs.
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationRadiusBoundaryAndNoPhantomCells)
+{
+  for (const auto & delta : std::vector<std::array<int, 2>>{{{3, 0}}, {{-3, 0}},
+      {{0, 3}}, {{0, -3}}, {{3, 3}}, {{-3, -3}}, {{4, 0}}, {{0, -4}}})
+  {
+    SCOPED_TRACE(::testing::Message() << delta[0] << "," << delta[1]);
+    configureNeighbor();
+    const auto destination = shiftedObstacle(delta[0], delta[1]);
+    receiveMessage(cloud(99850, {obstacle()}));
+    receiveMessage(cloud(99950, {destination}));
+    update();
+    const bool inside = std::abs(delta[0]) <= 3 && std::abs(delta[1]) <= 3;
+    EXPECT_EQ(inside ? LETHAL_OBSTACLE : FREE_SPACE, costAt(destination[0], destination[1]));
+    EXPECT_EQ(FREE_SPACE, obstacleCost());
+    const auto * grid = map_->getCostmap()->getCharMap();
+    EXPECT_EQ(inside ? 1 : 0, std::count(grid, grid + 200 * 200, LETHAL_OBSTACLE));
+  }
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationDoesNotCountCurrentFrameTwice)
+{
+  configureNeighbor();
+  std::vector<XYZ> points;
+  for (int y = -3; y <= 3; ++y) {
+    for (int x = -3; x <= 3; ++x) {points.push_back(shiftedObstacle(x, y));}
+  }
+  receiveMessage(cloud(99950, points));
+  update();
+  EXPECT_TRUE(layer_->gridIs(FREE_SPACE));
+  EXPECT_EQ(1u, layer_->observationSequence());
+  update();
+  update();
+  EXPECT_EQ(1u, layer_->observationSequence());
+  EXPECT_TRUE(layer_->gridIs(FREE_SPACE));
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationCountsOneVotePerPastFrame)
+{
+  configureNeighbor({rclcpp::Parameter("obstacles.occupy_min_hits", 3)});
+  receiveMessage(cloud(99850, {shiftedObstacle(-1, 0), shiftedObstacle(1, 0),
+      shiftedObstacle(0, -1), shiftedObstacle(0, 1)}));
+  receive(99900);
+  update();
+  EXPECT_EQ(FREE_SPACE, obstacleCost());
+  receive(99950);
+  update();
+  EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationUsesOnlyLastThreeActualObservations)
+{
+  for (const int misses : {1, 2}) {
+    SCOPED_TRACE(misses);
+    configureNeighbor();
+    receiveMessage(cloud(99800, {shiftedObstacle(2, 0)}));
+    for (int i = 0; i < misses; ++i) {receive(99840 + 40 * i, true);}
+    receive(99980);
+    update();
+    EXPECT_EQ(misses == 1 ? LETHAL_OBSTACLE : FREE_SPACE, obstacleCost());
+    EXPECT_FALSE(layer_->rawHitAt(1, obstacle()[0], obstacle()[1]));
+  }
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationRecordsHitsWhileSourceAlreadyOccupied)
+{
+  configureNeighbor();
+  for (int i = 0; i < 6; ++i) {
+    setTime(100000 + 100 * i);
+    receive(100000 + 100 * i);
+    update();
+  }
+  ASSERT_EQ(LETHAL_OBSTACLE, obstacleCost());
+  EXPECT_TRUE(layer_->rawHitAt(0, obstacle()[0], obstacle()[1]));
+  const auto destination = shiftedObstacle(3, 0);
+  setTime(100600);
+  receiveMessage(cloud(100600, {destination}));
+  update();
+  EXPECT_EQ(LETHAL_OBSTACLE, costAt(destination[0], destination[1]));
+  EXPECT_FALSE(layer_->rawHitAt(0, obstacle()[0], obstacle()[1]));
+  EXPECT_TRUE(layer_->rawHitAt(1, obstacle()[0], obstacle()[1]));
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationDoesNotUseRetainedOccupancyAsEvidence)
+{
+  auto options = region(-1.0, "all", -100, 100, -100, 100);
+  configureNeighbor(options);
+  receive(99790);
+  receive(99830);
+  receive(99870, true);
+  receive(99910, true);
+  receive(99950, true);
+  update();
+  ASSERT_EQ(LETHAL_OBSTACLE, obstacleCost());
+  const auto destination = shiftedObstacle(2, 0);
+  receiveMessage(cloud(99980, {destination}));
+  update();
+  EXPECT_EQ(FREE_SPACE, costAt(destination[0], destination[1]));
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationDoesNotKeepOldPositionOccupied)
+{
+  configureNeighbor();
+  const auto destination = shiftedObstacle(2, 0);
+  receive(99800);
+  receive(99840);
+  update();
+  ASSERT_EQ(LETHAL_OBSTACLE, obstacleCost());
+  receiveMessage(cloud(99880, {destination}));
+  update();
+  EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+  receiveMessage(cloud(99920, {destination}));
+  update();
+  EXPECT_EQ(FREE_SPACE, obstacleCost());
+  EXPECT_EQ(LETHAL_OBSTACLE, costAt(destination[0], destination[1]));
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationPreservesDestinationResetAfterFree)
+{
+  configureNeighbor();
+  receive(99770);
+  receive(99810);
+  receive(99850, true);
+  receive(99890);
+  receive(99930, true);
+  update();
+  ASSERT_EQ(FREE_SPACE, obstacleCost());
+  receive(99970);
+  update();
+  EXPECT_EQ(FREE_SPACE, obstacleCost());
+  receive(99990);
+  update();
+  EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationPartialClearInvalidatesSourceAndDestination)
+{
+  for (int which = 0; which < 3; ++which) {
+    SCOPED_TRACE(which);
+    configureNeighbor();
+    const auto source = shiftedObstacle(2, 0);
+    receiveMessage(cloud(99850, {source}));
+    update();
+    clearCell(which == 0 ? source : which == 1 ? obstacle() : shiftedObstacle(20, 20));
+    receive(99950);
+    update();
+    EXPECT_EQ(which == 2 ? LETHAL_OBSTACLE : FREE_SPACE, obstacleCost());
+    receive(99980);
+    update();
+    EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+  }
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationClearFiltersQueuedEvidence)
+{
+  configureNeighbor();
+  const auto source = shiftedObstacle(2, 0);
+  receiveMessage(cloud(99850, {source}));
+  clearCell(source);
+  receive(99950);
+  update();
+  EXPECT_EQ(FREE_SPACE, obstacleCost());
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationRollingMovesRawEvidenceInWorldCoordinates)
+{
+  for (const double robot_x : {4.0, 6.0}) {
+    SCOPED_TRACE(robot_x);
+    configureNeighbor();
+    receiveMessage(cloud(99850, {shiftedObstacle(2, 0)}));
+    update();
+    receive(99950);
+    update(robot_x, 6.0);
+    EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+  }
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationNewRollingCellsCannotBorrowOldEvidence)
+{
+  configureNeighbor({rclcpp::Parameter("obstacles.camera.obstacle_max_range", 20.0)});
+  const XYZ source{{9.925f, 3.225f, 0.5f}};
+  const XYZ destination{{10.025f, 3.225f, 0.5f}};
+  receiveMessage(cloud(99850, {source}));
+  update();
+  receiveMessage(cloud(99950, {destination}));
+  update(5.125, 5.0);
+  EXPECT_EQ(FREE_SPACE, costAt(destination[0], destination[1]));
+  receiveMessage(cloud(99980, {destination}));
+  update(5.125, 5.0);
+  EXPECT_EQ(LETHAL_OBSTACLE, costAt(destination[0], destination[1]));
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationBoundsDoNotWrapAcrossRows)
+{
+  configureNeighbor({rclcpp::Parameter("obstacles.camera.obstacle_max_range", 20.0)});
+  receiveMessage(cloud(99850, {{{9.975f, 3.225f, 0.5f}}}));
+  receiveMessage(cloud(99950, {{{0.025f, 3.275f, 0.5f}}}));
+  update();
+  EXPECT_TRUE(layer_->gridIs(FREE_SPACE));
+  for (const XYZ & corner : std::vector<XYZ>{{{.025f, .025f, .5f}}, {{9.975f, .025f, .5f}},
+      {{.025f, 9.975f, .5f}}, {{9.975f, 9.975f, .5f}}})
+  {
+    receiveMessage(cloud(99970, {corner}));
+    update();
+    receiveMessage(cloud(99990, {corner}));
+    update();
+    EXPECT_EQ(LETHAL_OBSTACLE, costAt(corner[0], corner[1]));
+    configureNeighbor({rclcpp::Parameter("obstacles.camera.obstacle_max_range", 20.0)});
+  }
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationFootprintClearRemovesRawEvidence)
+{
+  configureNeighbor({rclcpp::Parameter("obstacles.footprint_clearing_enabled", true)});
+  receive(99850);
+  update(obstacle()[0], obstacle()[1]);
+  ASSERT_EQ(FREE_SPACE, obstacleCost());
+  EXPECT_FALSE(layer_->rawHitAt(0, obstacle()[0], obstacle()[1]));
+  const auto target = shiftedObstacle(3, 0);
+  receiveMessage(cloud(99950, {target}));
+  update();
+  EXPECT_EQ(FREE_SPACE, costAt(target[0], target[1]));
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationResetAndResizeDiscardRawEvidence)
+{
+  for (int action = 0; action < 3; ++action) {
+    SCOPED_TRACE(action);
+    configureNeighbor();
+    receiveMessage(cloud(99850, {shiftedObstacle(2, 0)}));
+    update();
+    if (action == 0) {layer_->reset();}
+    if (action == 1) {layer_->deactivate(); layer_->activate();}
+    if (action == 2) {map_->resizeMap(200, 200, .05, 0, 0);}
+    EXPECT_EQ(0u, layer_->observationSequence());
+    receive(99950);
+    update();
+    EXPECT_EQ(FREE_SPACE, obstacleCost());
+  }
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationDoesNotBorrowPersistenceOrRefreshNeighborHold)
+{
+  auto options = adaptivePersistence();
+  append(options, region(5.0, "all", -100, 100, -100, 100));
+  configureNeighbor(options);
+  receive(99800);
+  receive(99840);
+  update();
+  const auto before = deadlines();
+  const auto destination = shiftedObstacle(2, 0);
+  receiveMessage(cloud(99900, {destination}));
+  update();
+  EXPECT_EQ(before, deadlines());
+  EXPECT_DOUBLE_EQ(.12, layer_->persistenceAt(destination[0], destination[1]));
+  EXPECT_EQ(LETHAL_OBSTACLE, costAt(destination[0], destination[1]));
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationRawEvidenceRespectsPointThresholdAndHeight)
+{
+  configureNeighbor({rclcpp::Parameter("obstacles.obstacle_pointcount", 2)});
+  const auto source = shiftedObstacle(2, 0);
+  receiveMessage(cloud(99850, {source}));
+  receiveMessage(cloud(99950, {obstacle(), obstacle()}));
+  update();
+  EXPECT_EQ(FREE_SPACE, obstacleCost());
+  configureNeighbor();
+  auto high = source; high[2] = 10;
+  receiveMessage(cloud(99850, {high}));
+  receive(99950);
+  update();
+  EXPECT_EQ(FREE_SPACE, obstacleCost());
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationInvalidOptionalRadiusUsesLegacyPolicy)
+{
+  for (const auto & parameter : std::vector<rclcpp::Parameter>{
+      rclcpp::Parameter("obstacles.occupy_confirmation_radius_cells", -1),
+      rclcpp::Parameter("obstacles.occupy_confirmation_radius_cells", 1000000),
+      rclcpp::Parameter("obstacles.occupy_confirmation_radius_cells", "3"),
+      rclcpp::Parameter("obstacles.occupy_confirmation_radius_cells", 3.0)})
+  {
+    configureNeighbor({parameter});
+    receiveMessage(cloud(99850, {shiftedObstacle(2, 0)}));
+    receive(99950);
+    update();
+    EXPECT_EQ(0u, layer_->observationSequence());
+    EXPECT_EQ(FREE_SPACE, obstacleCost());
+    receive(99980);
+    update();
+    EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+  }
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationLargeOptionalHistoryUsesLegacyPolicy)
+{
+  configureNeighbor({rclcpp::Parameter("obstacles.occupy_window", 1024)});
+  receive(99850);
+  receive(99950);
+  update();
+  EXPECT_EQ(0u, layer_->observationSequence());
+  EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationParameterRemainsReadOnly)
+{
+  configureNeighbor();
+  const auto result = node_->set_parameters_atomically(
+    {rclcpp::Parameter("obstacles.occupy_confirmation_radius_cells", 0)});
+  EXPECT_FALSE(result.successful);
+  receiveMessage(cloud(99850, {shiftedObstacle(3, 0)}));
+  receive(99950);
+  update();
+  EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationHistoriesAreIndependentPerLayer)
+{
+  configureNeighbor();
+  auto other_map = std::make_unique<LayeredCostmap>("map", false, false);
+  other_map->resizeMap(200, 200, .05, 0, 0);
+  auto other = std::make_shared<TestLayer<RegionAwareDecayLayer>>();
+  other->initialize(other_map.get(), "obstacles", tf_.get(), node_, nullptr);
+  other_map->addPlugin(other);
+  other->activate();
+  receiveMessage(cloud(99850, {shiftedObstacle(2, 0)}));
+  update();
+  other->pointCloud2Callback(std::make_shared<sensor_msgs::msg::PointCloud2>(
+      cloud(99950, {obstacle()})), other->buffer());
+  other_map->updateMap(5, 5, 0);
+  EXPECT_EQ(1u, other->observationSequence());
+  EXPECT_TRUE(other->gridIs(FREE_SPACE));
+  other->deactivate();
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationZeroRadiusKeepsLegacyTiming)
+{
+  configureNeighbor({rclcpp::Parameter("obstacles.occupy_confirmation_radius_cells", 0)});
+  receiveMessage(cloud(99850, {shiftedObstacle(1, 0)}));
+  receive(99900);
+  update();
+  EXPECT_EQ(FREE_SPACE, obstacleCost());
+  EXPECT_EQ(0u, layer_->observationSequence());
+  receive(99950);
+  update();
+  EXPECT_EQ(LETHAL_OBSTACLE, obstacleCost());
+}
+
+TEST_F(RegionAwareDecayLayerTest, NeighborConfirmationRandomInputsNeverMarkUnobservedCells)
+{
+  configureNeighbor();
+  std::mt19937 random(12042026);
+  std::vector<bool> previous_occupied(64, false);
+  std::vector<unsigned int> consecutive_misses(64, 0);
+  for (int frame = 0; frame < 200; ++frame) {
+    std::vector<XYZ> points;
+    std::vector<bool> hits(64, false);
+    for (int i = 0; i < 64; ++i) {
+      hits[i] = random() % 5 == 0;
+      if (hits[i]) {points.push_back(shiftedObstacle(i % 8, i / 8));}
+    }
+    const int64_t now = 100000 + frame * 100;
+    setTime(now);
+    receiveMessage(cloud(now, points));
+    update();
+    for (int i = 0; i < 64; ++i) {
+      const auto point = shiftedObstacle(i % 8, i / 8);
+      const bool occupied = costAt(point[0], point[1]) == LETHAL_OBSTACLE;
+      SCOPED_TRACE(::testing::Message() << "frame=" << frame << " cell=" << i);
+      if (occupied && !previous_occupied[i]) {EXPECT_TRUE(hits[i]);}
+      consecutive_misses[i] = hits[i] ? 0 : consecutive_misses[i] + 1;
+      if (consecutive_misses[i] >= 2) {EXPECT_FALSE(occupied);}
+      EXPECT_EQ(hits[i], layer_->rawHitAt(0, point[0], point[1]));
+      previous_occupied[i] = occupied;
+    }
+  }
 }
 }  // namespace nav2_costmap_2d

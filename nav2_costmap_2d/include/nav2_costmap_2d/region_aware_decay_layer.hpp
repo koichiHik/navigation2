@@ -130,6 +130,14 @@ protected:
     double persistence = 0.0;
     // Indexed like blind_regions_; only positive finite holds have deadlines.
     std::vector<int64_t> hold_deadlines_ns;
+    // A cleared destination must not re-confirm using pre-clear observations.
+    uint64_t confirm_after_observation = 0;
+  };
+
+  struct ObservationHistoryFrame
+  {
+    std::vector<uint8_t> hits;
+    uint64_t observation = 0;
   };
 
   struct QueuedObservation
@@ -152,6 +160,9 @@ protected:
 
   std::vector<std::shared_ptr<ObservationBufferWithBase>> observation_buffers_;
   std::vector<CellHistory> cells_;
+  // Raw, frame-aligned evidence; never contains occupancy or inflated costs.
+  std::vector<ObservationHistoryFrame> observation_history_;
+  uint64_t observation_sequence_ = 0;
   std::deque<std::shared_ptr<const QueuedObservation>> queue_;
   uint64_t queue_overflows_ = 0;
   uint64_t stale_dropped_ = 0;
@@ -169,6 +180,10 @@ private:
   void clearHistories();
   bool checkClock();
   void createHitMask(const Observation & observation);
+  void initializeObservationHistory();
+  void recordObservationHistory();
+  void clearObservationHistoryCell(size_t index);
+  bool confirmedByNeighborhood(size_t index) const;
   void updatePersistence(CellHistory & cell, int64_t observation_ns);
   void updateHoldDeadlines(CellHistory & cell);
   void applyObservation(
@@ -198,12 +213,14 @@ private:
   std::vector<geometry_msgs::msg::Point> transformed_footprint_;
   std::vector<BlindRegion> blind_regions_;
   std::vector<unsigned int> point_counts_;
+  std::vector<uint8_t> observation_shift_buffer_;
   std::string source_name_;
   std::string global_frame_;
   unsigned int occupy_min_hits_ = 1;
   unsigned int occupy_window_ = 1;
   unsigned int free_min_misses_ = 1;
   unsigned int free_window_ = 1;
+  int occupy_confirmation_radius_cells_ = 0;
   size_t observation_queue_size_ = 64;
   int obstacle_pointcount_ = 1;
   int combination_method_ = 1;
